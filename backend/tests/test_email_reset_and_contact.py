@@ -1,7 +1,9 @@
 """Tests for Password Reset (token lifecycle + SMTP) and Contact Us (validation, anti-spam, SMTP)."""
 import hashlib
 import logging
+import ssl
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,6 +13,7 @@ from sqlalchemy import select
 from app.api.v1 import contact as contact_module
 from app.core.database import AsyncSessionLocal
 from app.db.models import PasswordResetToken, User
+from app.services import auth_service as auth_service_module
 
 
 @pytest.mark.asyncio
@@ -24,6 +27,7 @@ async def test_forgot_and_reset_password_full_lifecycle(client: AsyncClient, cap
     )
 
     sent_messages = []
+    seen_contexts = []
 
     class FakeSMTP:
         def __init__(self, host, port, timeout=15):
@@ -36,8 +40,8 @@ async def test_forgot_and_reset_password_full_lifecycle(client: AsyncClient, cap
         def __exit__(self, *args):
             return False
 
-        def starttls(self):
-            pass
+        def starttls(self, context=None):
+            seen_contexts.append(context)
 
         def login(self, user, pwd):
             pass
@@ -61,6 +65,8 @@ async def test_forgot_and_reset_password_full_lifecycle(client: AsyncClient, cap
         assert r_unknown.json()["message"] == r.json()["message"]
 
     assert len(sent_messages) == 1
+    assert len(seen_contexts) == 1
+    assert isinstance(seen_contexts[0], ssl.SSLContext)
     body = sent_messages[0].get_content()
     assert "https://reqlint.test/reset-password?token=" in body
     raw_token = body.split("token=")[1].split()[0].strip()
@@ -189,3 +195,117 @@ async def test_contact_us_delivery_validation_antispam_and_failures(client: Asyn
     assert captured[0]["To"] == "owner@example.com"
     assert captured[0]["Reply-To"] == "sender@example.com"
     assert "[ReqLint Contact] Pertanyaan Integrasi" == captured[0]["Subject"]
+    # Verify SMTP_SSL received an explicit ssl.SSLContext
+    assert isinstance(mock_smtp_ssl.call_args.kwargs.get("context"), ssl.SSLContext)
+
+
+@pytest.mark.asyncio
+async def test_forgot_password_invalidates_previous_unused_tokens(client: AsyncClient):
+    auth_service_module._forgot_rate_limiter.clear()
+    email = "multitoken@example.com"
+    await client.post(
+        "/api/v1/auth/register",
+        json={"name": "Multi Token", "email": email, "password": "Pass1234", "password_confirmation": "Pass1234"},
+    )
+
+    sent_messages = []
+
+    class FakeSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def starttls(self, context=None):
+            pass
+
+        def login(self, user, pwd):
+            pass
+
+        def send_message(self, msg):
+            sent_messages.append(msg)
+
+    with patch("app.services.email_service.settings.SMTP_HOST", "smtp.example.test"), \
+         patch("app.services.email_service.settings.PUBLIC_BASE_URL", "https://reqlint.test"), \
+         patch("smtplib.SMTP", FakeSMTP):
+        assert (await client.post("/api/v1/auth/forgot-password", json={"email": email})).status_code == 200
+        assert (await client.post("/api/v1/auth/forgot-password", json={"email": email})).status_code == 200
+
+    assert len(sent_messages) == 2
+    first_token = sent_messages[0].get_content().split("token=")[1].split()[0].strip()
+    second_token = sent_messages[1].get_content().split("token=")[1].split()[0].strip()
+    assert first_token != second_token
+
+    # First token must be invalidated
+    r_old = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": first_token, "password": "NewPass123", "password_confirmation": "NewPass123"},
+    )
+    assert r_old.status_code == 400
+    assert r_old.json()["error_code"] == "INVALID_RESET_TOKEN"
+
+    # Newest token still succeeds
+    r_new = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": second_token, "password": "NewPass123", "password_confirmation": "NewPass123"},
+    )
+    assert r_new.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_forgot_password_rate_limiting_preserves_anti_enumeration(client: AsyncClient):
+    auth_service_module._forgot_rate_limiter.clear()
+    registered_email = "ratelimit-reg@example.com"
+    unknown_email = "ratelimit-unknown@example.com"
+
+    await client.post(
+        "/api/v1/auth/register",
+        json={"name": "RL User", "email": registered_email, "password": "Pass1234", "password_confirmation": "Pass1234"},
+    )
+
+    for target_email in (registered_email, unknown_email):
+        for _ in range(5):
+            r = await client.post("/api/v1/auth/forgot-password", json={"email": target_email})
+            assert r.status_code == 200
+        r_blocked = await client.post("/api/v1/auth/forgot-password", json={"email": target_email})
+        assert r_blocked.status_code == 429
+        assert r_blocked.json()["error_code"] == "RATE_LIMITED"
+
+
+def test_contact_proxy_ip_extraction_prevents_spoofing():
+    # Trusted proxy (127.0.0.1) with spoofed left-side XFF and real client + internal hop
+    req_trusted = SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        headers={"x-forwarded-for": "9.9.9.9, 203.0.113.42, 172.18.0.5"},
+    )
+    assert contact_module._extract_client_ip(req_trusted) == "203.0.113.42"
+
+    # Untrusted peer IP must ignore X-Forwarded-For and X-Real-IP completely
+    req_untrusted = SimpleNamespace(
+        client=SimpleNamespace(host="198.51.100.77"),
+        headers={"x-forwarded-for": "1.2.3.4", "x-real-ip": "5.6.7.8"},
+    )
+    assert contact_module._extract_client_ip(req_untrusted) == "198.51.100.77"
+
+    # Trusted proxy with X-Real-IP fallback
+    req_xreal = SimpleNamespace(
+        client=SimpleNamespace(host="172.17.0.2"),
+        headers={"x-real-ip": "203.0.113.99"},
+    )
+    assert contact_module._extract_client_ip(req_xreal) == "203.0.113.99"
+
+
+@pytest.mark.asyncio
+async def test_reset_password_backend_validation_parity(client: AsyncClient):
+    # Letters-only and digits-only passwords must be rejected with 422 INVALID_PASSWORD
+    for bad_pwd in ("abcdefgh", "12345678"):
+        r = await client.post(
+            "/api/v1/auth/reset-password",
+            json={"token": "any-token", "password": bad_pwd, "password_confirmation": bad_pwd},
+        )
+        assert r.status_code == 422
+        assert r.json()["error_code"] == "INVALID_PASSWORD"
