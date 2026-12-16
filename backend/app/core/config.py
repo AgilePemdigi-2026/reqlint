@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     SMTP_USE_SSL: bool = os.getenv("SMTP_USE_SSL", "false").lower() in ("1", "true", "yes")
     PUBLIC_BASE_URL: str = os.getenv("PUBLIC_BASE_URL", "http://localhost:3000")
     CONTACT_RECIPIENT_EMAIL: str = os.getenv("CONTACT_RECIPIENT_EMAIL", "")
+    # Comma-separated IPs/CIDRs of trusted reverse proxies (e.g., Coolify + Next.js proxy)
+    TRUSTED_PROXY_IPS: str = os.getenv(
+        "TRUSTED_PROXY_IPS",
+        "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",
+    )
 
     # CORS
     # Union annotation: a plain comma-separated string env value is passed through to the

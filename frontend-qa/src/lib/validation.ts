@@ -30,18 +30,31 @@ export function loginSchema(locale: UILocale = getUILocale()) {
   });
 }
 
+function passwordRule(locale: UILocale) {
+  return z
+    .string()
+    .min(8, msg('password_min', locale))
+    .regex(/[A-Za-z]/, msg('password_letter', locale))
+    .regex(/\d/, msg('password_digit', locale));
+}
+
 export function registerSchema(locale: UILocale = getUILocale()) {
   return z
     .object({
       name: z.string().trim().min(2, msg('name_min', locale)).max(60, msg('name_max', locale)),
       email: z.string().trim().min(1, msg('email_required', locale)).email(msg('email_invalid', locale)),
-      password: z
-        .string()
-        .min(8, msg('password_min', locale))
-        .regex(/[A-Za-z]/, msg('password_letter', locale))
-        .regex(/\d/, msg('password_digit', locale)),
+      password: passwordRule(locale),
       confirm: z.string().min(1, msg('confirm_required', locale)),
       terms: z.literal(true, { message: msg('terms_required', locale) }),
+    })
+    .refine((v) => v.password === v.confirm, { path: ['confirm'], message: msg('confirm_mismatch', locale) });
+}
+
+export function resetPasswordSchema(locale: UILocale = getUILocale()) {
+  return z
+    .object({
+      password: passwordRule(locale),
+      confirm: z.string().min(1, msg('confirm_required', locale)),
     })
     .refine((v) => v.password === v.confirm, { path: ['confirm'], message: msg('confirm_mismatch', locale) });
 }

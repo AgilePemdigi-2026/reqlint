@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import smtplib
+import ssl
 from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Optional
@@ -60,16 +61,22 @@ class EmailService:
         msg.set_content(body)
 
         def _send() -> None:
+            context = ssl.create_default_context()
             use_ssl = settings.SMTP_USE_SSL or int(settings.SMTP_PORT) == 465
             if use_ssl:
-                with smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as smtp:
+                with smtplib.SMTP_SSL(
+                    settings.SMTP_HOST,
+                    settings.SMTP_PORT,
+                    timeout=15,
+                    context=context,
+                ) as smtp:
                     if settings.SMTP_USERNAME:
                         smtp.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
                     smtp.send_message(msg)
             else:
                 with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as smtp:
                     if settings.SMTP_USE_TLS:
-                        smtp.starttls()
+                        smtp.starttls(context=context)
                     if settings.SMTP_USERNAME:
                         smtp.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
                     smtp.send_message(msg)

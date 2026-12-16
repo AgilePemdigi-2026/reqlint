@@ -5,7 +5,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 from fastapi import status
 
 from app.db.models import User, PasswordResetToken
@@ -13,9 +13,17 @@ from app.schemas.auth import RegisterRequest, LoginRequest, ForgotPasswordReques
 from app.core.security import hash_password, verify_password, dummy_verify_password, create_access_token
 from app.core.errors import AppException
 from app.core.config import settings
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.services.email_service import EmailService, EmailDeliveryError
 
 logger = logging.getLogger("reqlint.auth_service")
+
+# Per-email sliding window rate limiter for forgot-password (5 requests / 10 minutes)
+_forgot_rate_limiter = SlidingWindowRateLimiter(
+    window_seconds=600,
+    max_requests=5,
+    error_message="Terlalu banyak permintaan reset kata sandi. Silakan coba lagi beberapa menit lagi.",
+)
 
 class AuthService:
     @staticmethod
@@ -114,7 +122,11 @@ class AuthService:
         - SMTP_HOST kosong        → token TIDAK dikirim (real-email delivery
           pending deployment credentials); tidak ada token di log/respons.
         """
-        stmt = select(User).where(User.alamat_email == payload.email.strip().lower())
+        normalized_email = payload.email.strip().lower()
+        # Rate-limit before user lookup so registered and unregistered emails behave identically.
+        _forgot_rate_limiter.check(normalized_email)
+
+        stmt = select(User).where(User.alamat_email == normalized_email)
         result = await db.execute(stmt)
         user = result.scalar_one_or_none()
 
@@ -122,10 +134,21 @@ class AuthService:
             # Jangan berikan info bahwa email tidak ditemukan (anti-enumeration)
             return
 
+        # Invalidate any previously unused reset tokens for this user so only the newest remains valid.
+        now = datetime.now(timezone.utc)
+        await db.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.id_user == user.id_user,
+                PasswordResetToken.used_at.is_(None),
+            )
+            .values(used_at=now)
+        )
+
         # Buat token reset
         raw_token = secrets.token_urlsafe(48)
         token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-        expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+        expires_at = now + timedelta(hours=1)
 
         reset_token = PasswordResetToken(
             id_user=user.id_user,

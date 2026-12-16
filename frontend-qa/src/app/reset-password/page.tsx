@@ -8,6 +8,7 @@ import { AuthShell } from '@/components/auth/auth-shell';
 import { PasswordField } from '@/components/auth/fields';
 import { useT } from '@/lib/i18n';
 import { apiResetPassword } from '@/lib/api';
+import { fieldErrors, resetPasswordSchema } from '@/lib/validation';
 
 function ResetPasswordForm() {
   const t = useT();
@@ -54,14 +55,12 @@ function ResetPasswordForm() {
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
-    const password = form.get('password') as string;
-    const confirm = form.get('confirm') as string;
+    const password = (form.get('password') as string) ?? '';
+    const confirm = (form.get('confirm') as string) ?? '';
 
-    if (password.length < 8) {
-      return setErrors({ password: t('reset.min_chars') });
-    }
-    if (password !== confirm) {
-      return setErrors({ confirm: t('reset.mismatch') });
+    const parsed = resetPasswordSchema().safeParse({ password, confirm });
+    if (!parsed.success) {
+      return setErrors(fieldErrors(parsed.error));
     }
 
     setBusy(true);
